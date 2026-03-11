@@ -7,81 +7,74 @@ use App\Http\Resources\SubjectResource;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
 
-class SubjectController extends Controller
+class SubjectController extends BaseController
 {
-    // GET /api/subjects
-    public function index()
+    public function index(Request $request)
     {
-        return SubjectResource::collection(Subject::orderBy('name')->get());
+        $schoolId = $this->schoolId($request);
+        return SubjectResource::collection(
+            Subject::where('school_id', $schoolId)->orderBy('name')->get()
+        );
     }
 
-    // GET /api/subjects/{id}
-    public function show(string $id)
+    public function show(Request $request, string $id)
     {
-        return new SubjectResource(Subject::findOrFail($id));
+        $subject = Subject::where('school_id', $this->schoolId($request))->findOrFail($id);
+        return new SubjectResource($subject);
     }
 
-    // POST /api/subjects
     public function store(Request $request)
     {
+        $schoolId = $this->schoolId($request);
         $data = $request->validate([
-            'name'  => 'required|string|max:100|unique:subjects,name',
+            'name'  => ['required','string','max:100',
+                        Rule::unique('subjects','name')->where('school_id',$schoolId)->whereNull('deleted_at')],
             'code'  => 'nullable|string|max:10',
             'color' => 'nullable|string|max:7',
         ]);
-
         $subject = Subject::create([
+            'school_id' => $schoolId,
             'name'  => $data['name'],
             'code'  => $data['code']  ?? null,
             'color' => $data['color'] ?? '#6366f1',
         ]);
-
         return new SubjectResource($subject);
     }
 
-    // PUT /api/subjects/{id}
     public function update(Request $request, string $id)
     {
-        $subject = Subject::findOrFail($id);
-
+        $schoolId = $this->schoolId($request);
+        $subject  = Subject::where('school_id', $schoolId)->findOrFail($id);
         $data = $request->validate([
-            'name'  => ['sometimes', 'required', 'string', 'max:100', Rule::unique('subjects', 'name')->ignore($id)],
+            'name'  => ['sometimes','required','string','max:100',
+                        Rule::unique('subjects','name')->where('school_id',$schoolId)->whereNull('deleted_at')->ignore($id)],
             'code'  => 'sometimes|nullable|string|max:10',
             'color' => 'sometimes|nullable|string|max:7',
         ]);
-
         $subject->update($data);
-
         return new SubjectResource($subject);
     }
 
-    // DELETE /api/subjects/{id}  — soft delete
-    public function destroy(string $id)
+    public function destroy(Request $request, string $id)
     {
-        $subject = Subject::findOrFail($id);
-
+        $subject = Subject::where('school_id', $this->schoolId($request))->findOrFail($id);
         if ($subject->routines()->exists()) {
-            return response()->json([
-                'message' => 'Cannot delete subject with active timetable entries.'
-            ], 422);
+            return response()->json(['message' => 'Cannot delete subject with active timetable entries.'], 422);
         }
-
         $subject->delete();
         return response()->json(['message' => 'Subject deleted'], 200);
     }
 
-    // POST /api/subjects/{id}/restore
-    public function restore(string $id)
+    public function restore(Request $request, string $id)
     {
-        $subject = Subject::withTrashed()->findOrFail($id);
+        $subject = Subject::withTrashed()->where('school_id', $this->schoolId($request))->findOrFail($id);
         $subject->restore();
         return new SubjectResource($subject);
     }
 
-    // DELETE /api/subjects/{id}/force
-    public function forceDelete(string $id)
+    public function forceDelete(Request $request, string $id)
     {
-        $subject = Subject::withTrashed()->findOrFail($id);
+        $subject = Subject::withTrashed()->where('school_id', $this->schoolId($request))->findOrFail($id);
         $subject->teachers()->detach();
         $subject->forceDelete();
         return response()->json(['message' => 'Subject permanently deleted'], 200);

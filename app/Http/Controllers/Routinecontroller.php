@@ -7,13 +7,13 @@ use App\Http\Resources\RoutineResource;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
-class RoutineController extends Controller
+class RoutineController extends BaseController
 {
     // GET /api/routines
-    // Optional filters: ?section_id=x  ?class_id=x  ?teacher_id=x  ?day=Monday
     public function index(Request $request)
     {
-        $query = Routine::query();
+        $schoolId = $this->schoolId($request);
+        $query = Routine::where('school_id', $schoolId);
 
         if ($request->has('section_id'))  $query->where('section_id',  $request->section_id);
         if ($request->has('class_id'))    $query->where('class_id',    $request->class_id);
@@ -24,12 +24,13 @@ class RoutineController extends Controller
     }
 
     // GET /api/routines/{id}
-    public function show(string $id)
+    public function show(Request $request, string $id)
     {
-        return new RoutineResource(Routine::findOrFail($id));
+        $routine = Routine::where('school_id', $this->schoolId($request))->findOrFail($id);
+        return new RoutineResource($routine);
     }
 
-    // POST /api/routines  — single entry
+    // POST /api/routines
     public function store(Request $request)
     {
         $data = $request->validate([
@@ -41,32 +42,31 @@ class RoutineController extends Controller
             'day'       => 'required|in:Monday,Tuesday,Wednesday,Thursday,Friday,Saturday',
         ]);
 
-        // Use withTrashed() so we see ALL rows including soft-deleted ones.
-        // The DB unique constraint fires on ALL rows, so we must check/clean them too.
+        $sid = $this->schoolId($request);
 
-        // Check teacher double-booking (hard block — teacher physically can't be in two places)
+        // Teacher double-booking check — scoped to school
         $teacherConflict = Routine::withTrashed()
+            ->where('school_id',  $sid)
             ->where('teacher_id', $data['teacherId'])
             ->where('day',        $data['day'])
             ->where('period_id',  $data['periodId'])
-            ->whereNull('deleted_at')  // only active entries block teacher
+            ->whereNull('deleted_at')
             ->exists();
 
         if ($teacherConflict) {
-            return response()->json([
-                'message' => 'Teacher is already assigned to another class at this slot.'
-            ], 422);
+            return response()->json(['message' => 'Teacher is already assigned to another class at this slot.'], 422);
         }
 
-        // Section slot — forceDelete ANY existing row (active OR soft-deleted)
-        // because the DB unique constraint sees all rows regardless of deleted_at
+        // Clear existing section slot (including soft-deleted) — scoped to school
         Routine::withTrashed()
+            ->where('school_id',  $sid)
             ->where('section_id', $data['sectionId'])
             ->where('day',        $data['day'])
             ->where('period_id',  $data['periodId'])
             ->forceDelete();
 
         $routine = Routine::create([
+            'school_id'  => $sid,
             'teacher_id' => $data['teacherId'],
             'subject_id' => $data['subjectId'],
             'class_id'   => $data['classId'],
@@ -81,7 +81,8 @@ class RoutineController extends Controller
     // PUT /api/routines/{id}
     public function update(Request $request, string $id)
     {
-        $routine = Routine::findOrFail($id);
+        $sid     = $this->schoolId($request);
+        $routine = Routine::where('school_id', $sid)->findOrFail($id);
 
         $data = $request->validate([
             'teacherId' => 'required|integer|exists:teachers,id',
@@ -92,27 +93,25 @@ class RoutineController extends Controller
             'day'       => 'required|in:Monday,Tuesday,Wednesday,Thursday,Friday,Saturday',
         ]);
 
-        // Teacher conflict — exclude current routine, check withTrashed for active rows
         $teacherConflict = Routine::withTrashed()
+            ->where('school_id',  $sid)
             ->where('teacher_id', $data['teacherId'])
             ->where('day',        $data['day'])
             ->where('period_id',  $data['periodId'])
-            ->where('id',        '!=', $id)
+            ->where('id', '!=',   $id)
             ->whereNull('deleted_at')
             ->exists();
 
         if ($teacherConflict) {
-            return response()->json([
-                'message' => 'Teacher is already assigned to another class at this slot.'
-            ], 422);
+            return response()->json(['message' => 'Teacher is already assigned to another class at this slot.'], 422);
         }
 
-        // Section slot — forceDelete ALL rows (including soft-deleted) except current
         Routine::withTrashed()
+            ->where('school_id',  $sid)
             ->where('section_id', $data['sectionId'])
             ->where('day',        $data['day'])
             ->where('period_id',  $data['periodId'])
-            ->where('id',        '!=', $id)
+            ->where('id', '!=',   $id)
             ->forceDelete();
 
         $routine->update([
@@ -127,101 +126,128 @@ class RoutineController extends Controller
         return new RoutineResource($routine);
     }
 
-    // DELETE /api/routines/{id}  — soft delete
-    public function destroy(string $id)
+    // DELETE /api/routines/{id}
+    public function destroy(Request $request, string $id)
     {
-        Routine::findOrFail($id)->delete();
+        Routine::where('school_id', $this->schoolId($request))->findOrFail($id)->delete();
         return response()->json(['message' => 'Routine deleted'], 200);
     }
 
     // POST /api/routines/{id}/restore
-    public function restore(string $id)
+    public function restore(Request $request, string $id)
     {
-        $routine = Routine::withTrashed()->findOrFail($id);
+        $routine = Routine::withTrashed()->where('school_id', $this->schoolId($request))->findOrFail($id);
         $routine->restore();
         return new RoutineResource($routine);
     }
 
     // DELETE /api/routines/{id}/force
-    public function forceDelete(string $id)
+    public function forceDelete(Request $request, string $id)
     {
-        Routine::withTrashed()->findOrFail($id)->forceDelete();
+        Routine::withTrashed()->where('school_id', $this->schoolId($request))->findOrFail($id)->forceDelete();
         return response()->json(['message' => 'Routine permanently deleted'], 200);
     }
 
-    // ── Bulk operations ────────────────────────────────────
-
     // POST /api/routines/bulk-store
-    // Used by Auto-Schedule: insert all generated routines at once
     public function bulkStore(Request $request)
     {
+        $sid = $this->schoolId($request);
+
         $request->validate([
-            'routines'               => 'required|array|min:1',
-            'routines.*.teacherId'   => 'required|integer|exists:teachers,id',
-            'routines.*.subjectId'   => 'required|integer|exists:subjects,id',
-            'routines.*.classId'     => 'required|integer|exists:classes,id',
-            'routines.*.sectionId'   => 'required|integer|exists:sections,id',
-            'routines.*.periodId'    => 'required|integer|exists:periods,id',
-            'routines.*.day'         => 'required|in:Monday,Tuesday,Wednesday,Thursday,Friday,Saturday',
-            'clearSectionIds'        => 'nullable|array',   // optional: clear these sections first
-            'clearSectionIds.*'      => 'integer|exists:sections,id',
-            'clearAll'               => 'nullable|boolean', // optional: wipe entire timetable first
+            'routines'             => 'required|array|min:1',
+            'routines.*.teacherId' => 'required|integer|exists:teachers,id',
+            'routines.*.subjectId' => 'required|integer|exists:subjects,id',
+            'routines.*.classId'   => 'required|integer|exists:classes,id',
+            'routines.*.sectionId' => 'required|integer|exists:sections,id',
+            'routines.*.periodId'  => 'required|integer|exists:periods,id',
+            'routines.*.day'       => 'required|in:Monday,Tuesday,Wednesday,Thursday,Friday,Saturday',
+            'clearSectionIds'      => 'nullable|array',
+            'clearSectionIds.*'    => 'integer|exists:sections,id',
+            'clearAll'             => 'nullable|boolean',
         ]);
 
         $routines        = $request->input('routines');
         $clearSectionIds = $request->input('clearSectionIds', []);
         $clearAll        = $request->boolean('clearAll', false);
+        $skipped         = [];
 
-        DB::transaction(function () use ($routines, $clearSectionIds, $clearAll) {
+        DB::transaction(function () use ($routines, $clearSectionIds, $clearAll, $sid, &$skipped) {
+            // Clear scope — always scoped to school
             if ($clearAll) {
-                Routine::truncate();
+                Routine::withTrashed()->where('school_id', $sid)->forceDelete();
             } elseif (!empty($clearSectionIds)) {
-                Routine::withTrashed()->whereIn('section_id', $clearSectionIds)->forceDelete();
+                Routine::withTrashed()
+                    ->where('school_id', $sid)
+                    ->whereIn('section_id', $clearSectionIds)
+                    ->forceDelete();
             }
 
-            $rows = array_map(fn($r) => [
-                'teacher_id' => $r['teacherId'],
-                'subject_id' => $r['subjectId'],
-                'class_id'   => $r['classId'],
-                'section_id' => $r['sectionId'],
-                'period_id'  => $r['periodId'],
-                'day'        => $r['day'],
-                'created_at' => now(),
-                'updated_at' => now(),
-            ], $routines);
+            foreach (array_chunk($routines, 100) as $chunk) {
+                $rows = [];
+                foreach ($chunk as $r) {
+                    // Skip if teacher already busy (scoped to school)
+                    $busy = Routine::where('school_id',  $sid)
+                                   ->where('teacher_id', $r['teacherId'])
+                                   ->where('day',        $r['day'])
+                                   ->where('period_id',  $r['periodId'])
+                                   ->exists();
+                    if ($busy) {
+                        $skipped[] = $r;
+                        continue;
+                    }
 
-            // Insert in chunks to avoid hitting MySQL max_allowed_packet
-            foreach (array_chunk($rows, 100) as $chunk) {
-                Routine::insert($chunk);
+                    // Remove any existing section slot first
+                    Routine::withTrashed()
+                           ->where('school_id',  $sid)
+                           ->where('section_id', $r['sectionId'])
+                           ->where('day',        $r['day'])
+                           ->where('period_id',  $r['periodId'])
+                           ->forceDelete();
+
+                    $rows[] = [
+                        'school_id'  => $sid,
+                        'teacher_id' => $r['teacherId'],
+                        'subject_id' => $r['subjectId'],
+                        'class_id'   => $r['classId'],
+                        'section_id' => $r['sectionId'],
+                        'period_id'  => $r['periodId'],
+                        'day'        => $r['day'],
+                        'created_at' => now(),
+                        'updated_at' => now(),
+                    ];
+                }
+
+                if (!empty($rows)) {
+                    Routine::insert($rows);
+                }
             }
         });
 
+        $saved = count($routines) - count($skipped);
         return response()->json([
-            'message' => count($routines) . ' routines saved.',
-            'count'   => count($routines),
+            'message' => "{$saved} routines saved, " . count($skipped) . " skipped.",
+            'count'   => $saved,
+            'skipped' => $skipped,
         ], 201);
     }
 
     // DELETE /api/routines/clear
-    // Wipe all routines (Format All button)
-    public function clearAll()
+    public function clearAll(Request $request)
     {
-        $count = Routine::count();
-        Routine::forceDelete();
-        return response()->json([
-            'message' => "Cleared {$count} routines.",
-            'count'   => $count,
-        ], 200);
+        $sid   = $this->schoolId($request);
+        $count = Routine::withTrashed()->where('school_id', $sid)->count();
+        Routine::withTrashed()->where('school_id', $sid)->forceDelete();
+        return response()->json(['message' => "Cleared {$count} routines.", 'count' => $count]);
     }
 
     // DELETE /api/routines/clear-section/{sectionId}
-    // Wipe routines for one section only
-    public function clearSection(string $sectionId)
+    public function clearSection(Request $request, string $sectionId)
     {
-        $count = Routine::where('section_id', $sectionId)->forceDelete();
-        return response()->json([
-            'message' => "Cleared {$count} routines for section.",
-            'count'   => $count,
-        ], 200);
+        $sid   = $this->schoolId($request);
+        $count = Routine::withTrashed()
+                        ->where('school_id',  $sid)
+                        ->where('section_id', $sectionId)
+                        ->forceDelete();
+        return response()->json(['message' => "Cleared {$count} routines for section.", 'count' => $count]);
     }
 }

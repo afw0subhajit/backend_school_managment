@@ -5,90 +5,84 @@ namespace App\Http\Controllers;
 use App\Models\Period;
 use App\Http\Resources\PeriodResource;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 
-class PeriodController extends Controller
+class PeriodController extends BaseController
 {
-    // GET /api/periods
-    public function index()
+    public function index(Request $request)
     {
-        return PeriodResource::collection(Period::orderBy('number')->get());
+        $schoolId = $this->schoolId($request);
+        return PeriodResource::collection(
+            Period::where('school_id', $schoolId)->orderBy('number')->get()
+        );
     }
 
-    // GET /api/periods/{id}
-    public function show(string $id)
+    public function show(Request $request, string $id)
     {
-        return new PeriodResource(Period::findOrFail($id));
+        $period = Period::where('school_id', $this->schoolId($request))->findOrFail($id);
+        return new PeriodResource($period);
     }
 
-    // POST /api/periods
     public function store(Request $request)
     {
+        $schoolId = $this->schoolId($request);
         $data = $request->validate([
-            'number' => 'required|integer|min:1|unique:periods,number',
+            'number' => ['required','integer','min:1',
+                         Rule::unique('periods','number')->where('school_id',$schoolId)->whereNull('deleted_at')],
             'label'  => 'nullable|string|max:50',
             'start'  => 'required|date_format:H:i',
             'end'    => 'required|date_format:H:i|after:start',
         ]);
-
         $period = Period::create([
-            'number'     => $data['number'],
-            'label'      => $data['label'] ?? null,
-            'start_time' => $data['start'],
-            'end_time'   => $data['end'],
+            'school_id' => $schoolId,
+            'number'    => $data['number'],
+            'label'     => $data['label'] ?? null,
+            'start'     => $data['start'],
+            'end'       => $data['end'],
         ]);
-
         return new PeriodResource($period);
     }
 
-    // PUT /api/periods/{id}
     public function update(Request $request, string $id)
     {
-        $period = Period::findOrFail($id);
-
+        $schoolId = $this->schoolId($request);
+        $period   = Period::where('school_id', $schoolId)->findOrFail($id);
         $data = $request->validate([
-            'number' => 'sometimes|required|integer|min:1|unique:periods,number,' . $id,
+            'number' => ['sometimes','required','integer','min:1',
+                         Rule::unique('periods','number')->where('school_id',$schoolId)->whereNull('deleted_at')->ignore($id)],
             'label'  => 'sometimes|nullable|string|max:50',
             'start'  => 'sometimes|required|date_format:H:i',
             'end'    => 'sometimes|required|date_format:H:i',
         ]);
-
         $period->update([
-            'number'     => $data['number']     ?? $period->number,
-            'label'      => $data['label']      ?? $period->label,
-            'start_time' => $data['start']      ?? $period->start_time,
-            'end_time'   => $data['end']        ?? $period->end_time,
+            'number' => $data['number'] ?? $period->number,
+            'label'  => $data['label']  ?? $period->label,
+            'start'  => $data['start']  ?? $period->start,
+            'end'    => $data['end']    ?? $period->end,
         ]);
-
         return new PeriodResource($period);
     }
 
-    // DELETE /api/periods/{id}  — soft delete
-    public function destroy(string $id)
+    public function destroy(Request $request, string $id)
     {
-        $period = Period::findOrFail($id);
-
+        $period = Period::where('school_id', $this->schoolId($request))->findOrFail($id);
         if ($period->routines()->exists()) {
-            return response()->json([
-                'message' => 'Cannot delete period with active timetable entries.'
-            ], 422);
+            return response()->json(['message' => 'Cannot delete period with active timetable entries.'], 422);
         }
-
         $period->delete();
         return response()->json(['message' => 'Period deleted'], 200);
     }
 
-    // POST /api/periods/{id}/restore
-    public function restore(string $id)
+    public function restore(Request $request, string $id)
     {
-        $period = Period::withTrashed()->findOrFail($id);
+        $period = Period::withTrashed()->where('school_id', $this->schoolId($request))->findOrFail($id);
         $period->restore();
         return new PeriodResource($period);
     }
 
-    // DELETE /api/periods/{id}/force
-    public function forceDelete(string $id)
+    public function forceDelete(Request $request, string $id)
     {
-        Period::withTrashed()->findOrFail($id)->forceDelete();
+        Period::withTrashed()->where('school_id', $this->schoolId($request))->findOrFail($id)->forceDelete();
         return response()->json(['message' => 'Period permanently deleted'], 200);
     }
 }
